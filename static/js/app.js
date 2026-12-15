@@ -192,6 +192,43 @@ function renderCategoryFilters() {
 
 
 /* =========================================================
+   NORMALIZE CUSTOMER PRODUCTS (1 CARD PER AVAILABLE PRODUCT)
+========================================================= */
+
+function normalizeCustomerProducts(rawRows) {
+
+    const today = new Date().toISOString().split("T")[0];
+    const grouped = new Map();
+
+    for (const row of (rawRows || [])) {
+
+        const qty = Number(row.quantity_available || 0);
+        const isExpired = row.expiry_date && row.expiry_date < today;
+
+        if (qty <= 0 || isExpired) {
+            continue;
+        }
+
+        if (!grouped.has(row.product_id)) {
+
+            grouped.set(row.product_id, {
+                product_id: row.product_id,
+                product_name: row.product_name,
+                price: row.price,
+                category_id: row.category_id,
+                category_name: row.category_name,
+                quantity_available: 0
+            });
+        }
+
+        grouped.get(row.product_id).quantity_available += qty;
+    }
+
+    return Array.from(grouped.values());
+}
+
+
+/* =========================================================
    LOAD PRODUCTS
 ========================================================= */
 
@@ -237,7 +274,7 @@ async function loadProducts() {
         return;
     }
 
-    products = result.data;
+    products = normalizeCustomerProducts(result.data);
 
     renderProducts();
 }
@@ -267,9 +304,6 @@ function renderProducts() {
 
     products.forEach(product => {
 
-        const outOfStock =
-            product.quantity_available <= 0;
-
         const card =
             document.createElement("div");
 
@@ -282,16 +316,6 @@ function renderProducts() {
                 <span class="product-category">
                     ${escapeHTML(product.category_name || "Grocery")}
                 </span>
-
-                ${
-                    outOfStock
-                    ?
-                    `<span class="out-stock">
-                        OUT OF STOCK
-                    </span>`
-                    :
-                    ""
-                }
 
                 <span>
                     ${getProductIcon(product.product_name)}
@@ -318,22 +342,13 @@ function renderProducts() {
                         </div>
 
                         <div class="stock">
-                            ${
-                                outOfStock
-                                ? "Currently unavailable"
-                                : `${product.quantity_available} in stock`
-                            }
+                            ${product.quantity_available} in stock
                         </div>
 
                     </div>
 
                     <button
                         class="add-cart"
-                        ${
-                            outOfStock
-                            ? "disabled"
-                            : ""
-                        }
                         onclick="addToCart(${product.product_id})"
                         title="Add to cart">
                         +
