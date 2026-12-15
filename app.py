@@ -107,6 +107,29 @@ def customer_logout():
     session.clear()
     return jsonify({"success": True, "message": "Logged out successfully."})
 
+@app.route("/api/auth/me", methods=["GET"])
+def get_current_customer():
+    customer_id = session.get("customer_id")
+    if not customer_id:
+        return jsonify({"success": False, "message": "Not logged in."}), 401
+
+    customer = fetch_one(
+        "SELECT customer_id, full_name, email FROM customers WHERE customer_id = %s",
+        (customer_id,),
+    )
+    if not customer:
+        session.clear()
+        return jsonify({"success": False, "message": "Customer not found."}), 401
+
+    return jsonify({
+        "success": True,
+        "customer": {
+            "customer_id": customer["customer_id"],
+            "full_name": customer["full_name"],
+            "email": customer["email"],
+        },
+    })
+
 # ==========================================================
 # PRODUCTS & CATEGORIES
 # ==========================================================
@@ -142,6 +165,27 @@ def get_products():
                     r["expiry_date"] = r["expiry_date"].strftime("%Y-%m-%d")
             return jsonify({"success": True, "data": rows})
     except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+    finally:
+        conn.close()
+
+@app.route("/api/inventory/<int:inventory_id>/remove-expired", methods=["POST"])
+def remove_expired_batch(inventory_id):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE inventory
+                SET quantity_available = 0
+                WHERE inventory_id = %s
+                """,
+                (inventory_id,),
+            )
+            conn.commit()
+        return jsonify({"success": True, "message": "Expired batch removed from active stock."})
+    except Exception as e:
+        conn.rollback()
         return jsonify({"success": False, "message": str(e)}), 500
     finally:
         conn.close()
