@@ -223,7 +223,7 @@
         let availableProducts = [];
         let posCart = []; // Multi-item cart array
 
-       window.onload = () => {
+        window.onload = () => {
             loadAdminStats();
             loadInventoryAndPOSProducts();
             loadOnlineOrders();
@@ -259,6 +259,13 @@
                     const tbody = document.getElementById('inventory-table-body');
                     if (tbody) tbody.innerHTML = '';
 
+                    // Track products that already have at least one active batch (stock > 0)
+                    const productsWithActiveStock = new Set(
+                        availableProducts
+                            .filter(item => item.quantity_available > 0)
+                            .map(item => item.product_id)
+                    );
+
                     availableProducts.forEach(p => {
                         // 1. POS Dropdown: Only show batches with stock > 0, labeled with expiry date
                         if (select && p.quantity_available > 0) {
@@ -272,23 +279,34 @@
                                 </option>`;
                         }
 
-                        // 2. Central Inventory Monitor: Show all batches with red warnings
+                        // 2. Central Inventory Monitor: Show warnings & remove button for expired stock;
+                        // hide 0-stock batches once a newer active batch exists for that product
                         if (tbody) {
+                            if (p.quantity_available <= 0 && productsWithActiveStock.has(p.product_id)) {
+                                return;
+                            }
+
                             const today = new Date();
-                            const expiryDate = p.expiry_date ? new Date(p.expiry_date) : null;
+                            today.setHours(0, 0, 0, 0);
+                            const expiryDate = p.expiry_date ? new Date(p.expiry_date + "T00:00:00") : null;
                             const diffDays = expiryDate ? Math.ceil((expiryDate - today) / (1000 * 60 * 60 * 24)) : 999;
 
                             const isLowStock = p.quantity_available < 10;
                             const isExpiringSoon = diffDays <= 7; // Includes both expiring within 7 days AND already expired
+                            const isExpired = expiryDate ? expiryDate < today : false;
 
                             const stockStyle = isLowStock ? 'text-red-600 font-bold bg-red-50' : 'text-gray-700';
                             const expiryStyle = isExpiringSoon ? 'text-red-600 font-bold bg-red-50' : 'text-gray-700';
+
+                            const removeBtnHtml = isExpired && p.quantity_available > 0
+                                ? `<button onclick="removeExpiredBatch(${p.inventory_id})" class="ml-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold px-2 py-0.5 rounded transition">Remove</button>`
+                                : '';
 
                             tbody.innerHTML += `
                                 <tr class="border-b">
                                     <td class="p-2 font-medium">${p.product_name}</td>
                                     <td class="p-2 ${stockStyle}">${p.quantity_available} ${isLowStock ? '⚠️' : ''}</td>
-                                    <td class="p-2 ${expiryStyle}">${p.expiry_date || 'N/A'} ${isExpiringSoon ? '⚠️' : ''}</td>
+                                    <td class="p-2 ${expiryStyle}">${p.expiry_date || 'N/A'} ${isExpiringSoon ? '⚠️' : ''}${removeBtnHtml}</td>
                                     <td class="p-2">PKR ${p.price}</td>
                                 </tr>
                             `;
@@ -370,6 +388,26 @@
             } catch (err) {
                 console.error("Restock error:", err);
                 alert("An error occurred while updating inventory.");
+            }
+        }
+
+        async function removeExpiredBatch(inventoryId) {
+            if (!confirm("Remove this expired batch from active stock?")) return;
+
+            try {
+                const res = await fetch(`/api/inventory/${inventoryId}/remove-expired`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' }
+                });
+                const result = await res.json();
+                alert(result.message);
+                if (result.success) {
+                    loadAdminStats();
+                    loadInventoryAndPOSProducts();
+                }
+            } catch (err) {
+                console.error("Remove expired batch error:", err);
+                alert("An error occurred while removing the expired batch.");
             }
         }
 
@@ -481,6 +519,7 @@
                 alert("An error occurred during POS checkout.");
             }
         }
+
         async function loadOnlineOrders() {
             try {
                 const res = await fetch('/api/admin/online-orders');
