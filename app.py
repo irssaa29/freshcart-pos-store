@@ -1,12 +1,13 @@
 import os
-from datetime import datetime, date
 from decimal import Decimal
 from flask import (
     Flask,
     request,
     jsonify,
     session,
-    render_template
+    render_template,
+    redirect,
+    url_for,
 )
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -147,19 +148,21 @@ def get_products():
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT 
+                SELECT
                     i.inventory_id,
-                    p.product_id, 
-                    p.product_name, 
-                    p.price, 
-                    i.quantity_available, 
+                    p.product_id,
+                    p.product_name,
+                    p.category_id,
+                    c.category_name,
+                    p.price,
+                    i.quantity_available,
                     i.expiry_date
                 FROM inventory i
                 JOIN products p ON i.product_id = p.product_id
+                LEFT JOIN categories c ON p.category_id = c.category_id
                 ORDER BY p.product_name ASC, i.expiry_date ASC NULLS LAST
             """)
             rows = cur.fetchall()
-            # Format date to string so JSON serializes cleanly
             for r in rows:
                 if r["expiry_date"]:
                     r["expiry_date"] = r["expiry_date"].strftime("%Y-%m-%d")
@@ -191,6 +194,43 @@ def remove_expired_batch(inventory_id):
         conn.close()
 
 # ==========================================================
+# HELPER: DEDUCT FROM EARLIEST VALID BATCHES (FEFO)
+# ==========================================================
+def deduct_inventory_fefo(cur, product_id, qty_needed):
+    cur.execute(
+        """
+        SELECT inventory_id, quantity_available
+        FROM inventory
+        WHERE product_id = %s
+          AND quantity_available > 0
+          AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+        ORDER BY expiry_date ASC NULLS LAST, inventory_id ASC
+        FOR UPDATE
+        """,
+        (product_id,),
+    )
+    batches = cur.fetchall()
+    total_valid = sum(int(b["quantity_available"]) for b in batches)
+    if total_valid < qty_needed:
+        raise Exception(f"Insufficient valid stock for product ID {product_id}.")
+
+    remaining = qty_needed
+    for batch in batches:
+        if remaining <= 0:
+            break
+        avail = int(batch["quantity_available"])
+        take = min(avail, remaining)
+        cur.execute(
+            """
+            UPDATE inventory
+            SET quantity_available = quantity_available - %s
+            WHERE inventory_id = %s
+            """,
+            (take, batch["inventory_id"]),
+        )
+        remaining -= take
+
+# ==========================================================
 # CHECKOUT & TRANSACTION (ONLINE ORDERS)
 # ==========================================================
 @app.route("/api/orders/checkout", methods=["POST"])
@@ -210,19 +250,30 @@ def checkout():
             total_amount = Decimal('0.00')
             processed_items = []
 
-            # 1. Verify and lock inventory rows
+            # 1. Verify product prices & non-expired available stock
             for item in items:
                 prod_id = item["product_id"]
                 qty = int(item["quantity"])
+                if qty <= 0:
+                    raise Exception("Item quantity must be greater than zero.")
 
                 cur.execute("SELECT product_id, price FROM products WHERE product_id = %s", (prod_id,))
                 prod = cur.fetchone()
                 if not prod:
                     raise Exception(f"Product ID {prod_id} not found.")
 
-                cur.execute("SELECT quantity_available FROM inventory WHERE product_id = %s FOR UPDATE", (prod_id,))
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(quantity_available), 0) AS total_stock
+                    FROM inventory
+                    WHERE product_id = %s
+                      AND quantity_available > 0
+                      AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+                    """,
+                    (prod_id,),
+                )
                 inv = cur.fetchone()
-                if not inv or inv["quantity_available"] < qty:
+                if not inv or int(inv["total_stock"]) < qty:
                     raise Exception(f"Insufficient stock for product ID {prod_id}.")
 
                 subtotal = prod["price"] * qty
@@ -237,18 +288,14 @@ def checkout():
             """, (customer_id, total_amount))
             order_id = cur.fetchone()["order_id"]
 
-            # 3. Create Order Details & Decrease Inventory
+            # 3. Create Order Details & Deduct from Earliest Valid Batch (FEFO)
             for item in processed_items:
                 cur.execute("""
                     INSERT INTO order_details (order_id, product_id, quantity, unit_price)
                     VALUES (%s, %s, %s, %s)
                 """, (order_id, item["product_id"], item["quantity"], item["price"]))
 
-                cur.execute("""
-                    UPDATE inventory
-                    SET quantity_available = quantity_available - %s
-                    WHERE product_id = %s
-                """, (item["quantity"], item["product_id"]))
+                deduct_inventory_fefo(cur, item["product_id"], item["quantity"])
 
             # 4. Create Payment Record
             cur.execute("""
@@ -270,25 +317,22 @@ def checkout():
         return jsonify({"success": False, "message": str(e)}), 400
     finally:
         conn.close()
+
 # ==========================================================
 # ADMIN DASHBOARD & STATISTICS
 # ==========================================================
-from flask import session, redirect, url_for, render_template
-
-# Admin Login Page Route
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     if request.method == "POST":
         data = request.get_json() if request.is_json else request.form
         username = data.get("username")
         password = data.get("password")
-        
-        # Query database to check if this approved admin exists
+
         admin_record = fetch_one(
-            "SELECT * FROM admins WHERE username = %s AND password = %s", 
+            "SELECT * FROM admins WHERE username = %s AND password = %s",
             (username, password)
         )
-        
+
         if admin_record:
             session['is_admin'] = True
             session['admin_user'] = username
@@ -299,16 +343,14 @@ def admin_login():
             if request.is_json:
                 return jsonify({"success": False, "message": "Invalid credentials or unauthorized username."}), 401
             return render_template("admin_login.html", error="Invalid username or password")
-            
+
     return render_template("admin_login.html")
 
-# Admin Logout Route
 @app.route("/admin/logout")
 def admin_logout():
     session.pop('is_admin', None)
     return redirect(url_for('admin_login'))
 
-# Protect your existing /admin dashboard route
 @app.route("/admin")
 def admin_dashboard():
     if not session.get('is_admin'):
@@ -335,7 +377,6 @@ def admin_stats():
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
 
-#admin restock
 @app.route("/api/admin/restock", methods=["POST"])
 def admin_restock():
     data = request.get_json() or {}
@@ -350,7 +391,6 @@ def admin_restock():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            # 1. If brand-new product, insert into products table first
             if is_new:
                 name = (data.get("product_name") or "").strip()
                 category = (data.get("category") or "General").strip()
@@ -366,16 +406,15 @@ def admin_restock():
                 """, (name, category, Decimal(str(price))))
                 product_id = cur.fetchone()["product_id"]
 
-            # 2. Check if a batch with the exact same product_id & expiry_date exists
             cur.execute("""
-                SELECT inventory_id FROM inventory 
+                SELECT inventory_id FROM inventory
                 WHERE product_id = %s AND expiry_date = %s
             """, (product_id, expiry_date))
             existing_batch = cur.fetchone()
 
             if existing_batch:
                 cur.execute("""
-                    UPDATE inventory 
+                    UPDATE inventory
                     SET quantity_available = quantity_available + %s
                     WHERE inventory_id = %s
                 """, (quantity_added, existing_batch["inventory_id"]))
@@ -393,6 +432,7 @@ def admin_restock():
         return jsonify({"success": False, "message": str(e)}), 400
     finally:
         conn.close()
+
 # ==========================================================
 # PHYSICAL POS CHECKOUT (In-Store Sale)
 # ==========================================================
@@ -411,7 +451,6 @@ def pos_checkout():
             total_amount = Decimal('0.00')
             processed_items = []
 
-            # 1. Validate stock and compute total
             for item in items:
                 inv_id = item["inventory_id"]
                 prod_id = item["product_id"]
@@ -436,7 +475,6 @@ def pos_checkout():
                     "price": prod["price"]
                 })
 
-            # 2. Create Order marked as Physical / Walk-in
             cur.execute("""
                 INSERT INTO orders (customer_id, order_date, order_status, total_amount, order_type)
                 VALUES (NULL, CURRENT_DATE, 'Delivered', %s, 'Physical')
@@ -444,7 +482,6 @@ def pos_checkout():
             """, (total_amount,))
             order_id = cur.fetchone()["order_id"]
 
-            # 3. Add order details & decrement shared inventory
             for item in processed_items:
                 cur.execute("""
                     INSERT INTO order_details (order_id, product_id, quantity, unit_price)
@@ -457,7 +494,6 @@ def pos_checkout():
                     WHERE inventory_id = %s
                 """, (item["quantity"], item["inventory_id"]))
 
-            # 4. Record Payment
             cur.execute("""
                 INSERT INTO payments (order_id, payment_method, amount, discount, payment_status, payment_date)
                 VALUES (%s, %s, %s, 0.00, 'Paid', CURRENT_DATE)
@@ -471,9 +507,6 @@ def pos_checkout():
         return jsonify({"success": False, "message": str(e)}), 400
     finally:
         conn.close()
-@app.route("/admin")
-def admin_panel():
-    return render_template("admin.html")
 
 # ==========================================================
 # ONLINE ORDERS & DELIVERY MANAGEMENT (ADMIN)
@@ -484,7 +517,7 @@ def get_admin_online_orders():
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT 
+                SELECT
                     o.order_id,
                     o.order_date,
                     o.total_amount,
@@ -502,7 +535,7 @@ def get_admin_online_orders():
                 LEFT JOIN deliveries d ON o.order_id = d.order_id
                 LEFT JOIN payments p ON o.order_id = p.order_id
                 WHERE o.customer_id IS NOT NULL
-                ORDER BY 
+                ORDER BY
                     CASE WHEN COALESCE(d.delivery_status, o.order_status) = 'Pending' THEN 0 ELSE 1 END,
                     o.order_id DESC
             """)
@@ -531,7 +564,6 @@ def get_admin_online_orders():
     finally:
         conn.close()
 
-
 @app.route("/api/admin/orders/<int:order_id>/delivery-status", methods=["POST"])
 def update_delivery_status(order_id):
     data = request.get_json() or {}
@@ -543,14 +575,12 @@ def update_delivery_status(order_id):
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            # Update deliveries table
             cur.execute("""
                 UPDATE deliveries
                 SET delivery_status = %s
                 WHERE order_id = %s
             """, (new_status, order_id))
 
-            # Sync orders table & mark COD payment as Paid when Delivered
             cur.execute("""
                 UPDATE orders
                 SET order_status = %s
@@ -571,6 +601,7 @@ def update_delivery_status(order_id):
         return jsonify({"success": False, "message": str(e)}), 400
     finally:
         conn.close()
+
 # ==========================================================
 # RUN SERVER
 # ==========================================================
